@@ -1,0 +1,28 @@
+const express = require('express');
+const helmet = require('helmet');
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
+const path = require('node:path');
+const db = require('./db');
+const app = express();
+const SECRET = process.env.JWT_SECRET || 'DEV-ONLY-change-this-secret-before-deploying-veloz';
+app.use(helmet({contentSecurityPolicy:false}));
+app.use(express.json({limit:'100kb'}));
+const publicDir = path.join(__dirname, 'public');
+app.get('/', (req, res) => res.sendFile(path.join(publicDir, 'index.html')));
+app.get('/frota', (req, res) => res.sendFile(path.join(publicDir, 'pages', 'frota.html')));
+app.get('/sobre', (req, res) => res.sendFile(path.join(publicDir, 'pages', 'sobre.html')));
+app.use(express.static(publicDir, { index: false }));
+function auth(req,res,next){const h=req.headers.authorization||'';const token=h.startsWith('Bearer ')?h.slice(7):'';try{req.user=jwt.verify(token,SECRET);next()}catch{return res.status(401).json({error:'Autenticação necessária.'})}}
+app.get('/api/health',(req,res)=>res.json({status:'ok',service:'Veloz API'}));
+app.get('/api/vehicles',(req,res)=>res.json(db.prepare('SELECT id,name,category,daily_price AS price,transmission AS gear,seats,bags,image_url AS image FROM vehicles ORDER BY id').all()));
+app.post('/api/sellers/register',async(req,res)=>{const {name,email,password}=req.body||{};if(!name||name.trim().length<3||!/^\S+@\S+\.\S+$/.test(email||'')||!password||password.length<8)return res.status(400).json({error:'Informe nome, e-mail válido e senha com pelo menos 8 caracteres.'});try{const hash=await bcrypt.hash(password,12);const info=db.prepare('INSERT INTO sellers(name,email,password_hash) VALUES(?,?,?)').run(name.trim(),email.trim().toLowerCase(),hash);const user={id:info.lastInsertRowid,name:name.trim(),email:email.trim().toLowerCase()};const token=jwt.sign(user,SECRET,{expiresIn:'8h'});res.status(201).json({user,token})}catch(e){if(String(e.message).includes('UNIQUE'))return res.status(409).json({error:'E-mail já cadastrado.'});res.status(500).json({error:'Não foi possível cadastrar vendedor.'})}});
+app.post('/api/sellers/login',async(req,res)=>{const {email,password}=req.body||{};const seller=db.prepare('SELECT * FROM sellers WHERE email=?').get(String(email||'').trim().toLowerCase());if(!seller||!await bcrypt.compare(password||'',seller.password_hash))return res.status(401).json({error:'E-mail ou senha inválidos.'});const user={id:seller.id,name:seller.name,email:seller.email};res.json({user,token:jwt.sign(user,SECRET,{expiresIn:'8h'})})});
+app.get('/api/sellers/me',auth,(req,res)=>res.json({user:req.user}));
+app.get('/api/customers',auth,(req,res)=>res.json(db.prepare('SELECT id,name,document_type AS docType,document_number AS docNumber,phone,email,created_at AS createdAt FROM customers WHERE seller_id=? ORDER BY id DESC').all(req.user.id)));
+app.post('/api/customers',auth,(req,res)=>{const {name,docType,docNumber,phone='',email=''}=req.body||{};const digits=String(docNumber||'').replace(/\D/g,'');if(!name||name.trim().length<3||!['CPF','RG'].includes(docType)|| (docType==='CPF'&&digits.length!==11)||(docType==='RG'&&(digits.length<5||digits.length>14)))return res.status(400).json({error:'Confira nome e documento do cliente.'});try{const info=db.prepare('INSERT INTO customers(seller_id,name,document_type,document_number,phone,email) VALUES(?,?,?,?,?,?)').run(req.user.id,name.trim(),docType,digits,phone,email);res.status(201).json({id:info.lastInsertRowid,name:name.trim(),docType,docNumber:digits,phone,email})}catch(e){if(String(e.message).includes('UNIQUE'))return res.status(409).json({error:'Este documento já está cadastrado.'});res.status(500).json({error:'Falha ao cadastrar cliente.'})}});
+app.delete('/api/customers/:id',auth,(req,res)=>{const result=db.prepare('DELETE FROM customers WHERE id=? AND seller_id=?').run(req.params.id,req.user.id);if(!result.changes)return res.status(404).json({error:'Cliente não encontrado.'});res.status(204).end()});
+app.post('/api/reservations', (req,res)=>{const {customerName,customerEmail,customerPhone,vehicleId,start,end,place,total}=req.body||{};if(!customerName||!customerEmail||!customerPhone||!place||!start||!end||end<=start||!Number.isFinite(Number(total))||Number(total)<=0)return res.status(400).json({error:'Preencha os dados e informe datas válidas.'});const vehicle=db.prepare('SELECT id FROM vehicles WHERE id=?').get(vehicleId);if(!vehicle)return res.status(404).json({error:'Veículo não encontrado.'});const code='VZ-'+require('node:crypto').randomBytes(3).toString('hex').toUpperCase();const info=db.prepare('INSERT INTO reservations(code,customer_name,customer_email,customer_phone,vehicle_id,pickup_date,return_date,pickup_location,total) VALUES(?,?,?,?,?,?,?,?,?)').run(code,customerName,customerEmail,customerPhone,vehicleId,start,end,place,Number(total));res.status(201).json({id:info.lastInsertRowid,code,status:'Pendente'})});
+app.get('/api/reservations',auth,(req,res)=>res.json(db.prepare('SELECT r.id,r.code,r.customer_name AS customerName,r.pickup_date AS start,r.return_date AS end,r.total,r.status,v.name AS vehicle FROM reservations r JOIN vehicles v ON v.id=r.vehicle_id ORDER BY r.id DESC').all()));
+app.use('/api',(req,res)=>res.status(404).json({error:'Rota não encontrada.'}));
+module.exports=app;
